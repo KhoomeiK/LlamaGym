@@ -59,18 +59,25 @@ class Agent(ABC):
         prompt = self.tokenizer.apply_chat_template(
             messages, tokenize=False, add_generation_prompt=True
         )
-        inputs = self.tokenizer(prompt, return_tensors="pt").to(self.device)
+        # The chat template already adds any special tokens it needs.
+        inputs = self.tokenizer(
+            prompt, return_tensors="pt", add_special_tokens=False
+        ).to(self.device)
         generate_ids = self.model.generate(
             inputs=inputs.input_ids,
+            attention_mask=inputs.attention_mask,
             **{
                 key.split("/")[-1]: value
                 for key, value in self.generate_config_dict.items()
             }
         )
+        # generate() returns the prompt followed by the new tokens; keep only
+        # the new tokens, so this works with any chat template.
+        new_ids = generate_ids[:, inputs.input_ids.shape[1] :]
         outputs = self.tokenizer.batch_decode(
-            generate_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False
+            new_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False
         )
-        response = outputs[0].split("[/INST]")[-1].strip()
+        response = outputs[0].strip()
 
         return response
 
@@ -93,15 +100,26 @@ class Agent(ABC):
     def format_episode_for_ppo(self, messages, rewards):
         queries, responses = [], []
         for i in range(2, len(messages), 2):
-            prompt = self.tokenizer.apply_chat_template(
+            # The query is the conversation up to this turn, ending with the
+            # prompt for the assistant's reply; the response is what the full
+            # conversation adds after it. This works with any chat template.
+            query = self.tokenizer.apply_chat_template(
+                messages[:i], tokenize=False, add_generation_prompt=True
+            )
+            conversation = self.tokenizer.apply_chat_template(
                 messages[: i + 1], tokenize=False, add_generation_prompt=False
             )
-            conversation_chunks = prompt.split("[/INST] ")
-            query = "[/INST] ".join(conversation_chunks[:-1]) + "[/INST] "
-            response = conversation_chunks[-1]
+            if conversation.startswith(query):
+                response = conversation[len(query) :]
+            else:
+                response = messages[i]["content"]
 
-            query = self.tokenizer(query, return_tensors="pt").input_ids[0]
-            response = self.tokenizer(response, return_tensors="pt").input_ids[0]
+            query = self.tokenizer(
+                query, return_tensors="pt", add_special_tokens=False
+            ).input_ids[0]
+            response = self.tokenizer(
+                response, return_tensors="pt", add_special_tokens=False
+            ).input_ids[0]
 
             queries.append(query)
             responses.append(response)
